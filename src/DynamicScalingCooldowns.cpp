@@ -29,10 +29,12 @@
 #include "Pet.h"
 #include "Player.h"
 #include "ScriptMgr.h"
+#include "SpellHistory.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "Timer.h"
 
+#include <algorithm>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -100,16 +102,22 @@ namespace
         uint8 neverIn = 0; // never reset there
     };
 
-    // The core's arena rule: cooldowns under 10 minutes, not item cooldowns without spell data, nor the ones that
-    // only start when leaving combat
-    bool IsShortCooldown(SpellInfo const* spellInfo, SpellCooldown const& cooldown, uint32 infTime)
+    // The core's arena rule (Player::RemoveArenaSpellCooldowns): cooldowns under 10 minutes, not the ones on hold
+    // (they only start when their aura or summon ends)
+    bool IsShortCooldown(SpellInfo const* spellInfo, SpellHistory::CooldownEntry const& cooldown,
+        SpellHistory::Clock::time_point longCooldownEnd)
     {
         if (spellInfo->HasAttribute(SPELL_ATTR4_IGNORE_DEFAULT_ARENA_RESTRICTIONS))
             return true;
 
+        if (cooldown.OnHold || cooldown.CooldownEnd >= longCooldownEnd)
+            return false;
+
+        int32 duration = -1;
+        int32 categoryDuration = -1;
+        SpellHistory::GetCooldownDurations(spellInfo, cooldown.ItemId, &duration, nullptr, &categoryDuration);
         uint32 const limit = 10 * MINUTE * IN_MILLISECONDS;
-        return spellInfo->RecoveryTime < limit && spellInfo->CategoryRecoveryTime < limit &&
-            cooldown.end < infTime && cooldown.maxduration < limit;
+        return duration < int32(limit) && categoryDuration < int32(limit);
     }
 
     // `dynamic_scaling_cooldown_reset`.`type`
@@ -325,25 +333,42 @@ public:
     // One player's cooldowns. startedAfter (game time in ms): only cooldowns that started since then (duels).
     void ResetPlayer(Player* player, CooldownContext context, std::string const& reason, uint32 startedAfter = 0)
     {
-        uint32 infTime = GameTime::GetGameTimeMS().count() + infinityCooldownDelayCheck;
-        std::vector<uint32> reset;
-        for (auto const& [spellId, cooldown] : player->GetSpellCooldownMap())
+        SpellHistory::Clock::time_point const now = GameTime::GetSystemTime();
+        SpellHistory::Clock::time_point const longCooldownEnd = now + 10min;
+        // startedAfter as a system clock time: the cooldown entries keep system clock times
+        SpellHistory::Clock::time_point startedAfterTime{};
+        if (startedAfter)
         {
-            if (startedAfter && (cooldown.end < cooldown.maxduration || cooldown.end - cooldown.maxduration <
-                startedAfter))
-                continue;
-
-            SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spellId);
-            if (!spellInfo)
-                continue;
-
-            int8 listed = SpellListed(spellId, spellInfo->GetCategory(), context);
-            if (listed == 1 || (listed == -1 && shortCooldowns && IsShortCooldown(spellInfo, cooldown, infTime)))
-                reset.push_back(spellId);
+            uint32 const nowMs = GameTime::GetGameTimeMS().count();
+            startedAfterTime = now - std::chrono::milliseconds(nowMs > startedAfter ? nowMs - startedAfter : 0);
         }
 
-        for (uint32 spellId : reset)
-            player->RemoveSpellCooldown(spellId, true);
+        player->GetSpellHistory()->ResetCooldowns([&](SpellHistory::CooldownStorageType::iterator itr) -> bool
+        {
+            SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(itr->first);
+            if (!spellInfo)
+                return false;
+
+            if (startedAfter)
+            {
+                // A cooldown started at its end minus its full length; script cooldowns without DBC or item
+                // durations can't be dated and are left alone
+                if (itr->second.OnHold)
+                    return false;
+
+                int32 duration = -1;
+                int32 categoryDuration = -1;
+                SpellHistory::GetCooldownDurations(spellInfo, itr->second.ItemId, &duration, nullptr,
+                    &categoryDuration);
+                int32 const length = std::max(duration, categoryDuration);
+                if (length <= 0 || itr->second.CooldownEnd - std::chrono::milliseconds(length) < startedAfterTime)
+                    return false;
+            }
+
+            int8 listed = SpellListed(itr->first, spellInfo->GetCategory(), context);
+            return listed == 1 ||
+                (listed == -1 && shortCooldowns && IsShortCooldown(spellInfo, itr->second, longCooldownEnd));
+        }, true);
 
         // Not after duels: a Bloodlust from before the duel would come back
         if (removeSated && context != CONTEXT_DUEL)
@@ -355,9 +380,7 @@ public:
         if (petCooldowns)
             if (Pet* pet = player->GetPet())
             {
-                for (auto const& cooldown : pet->m_CreatureSpellCooldowns)
-                    player->SendClearCooldown(cooldown.first, pet);
-                pet->m_CreatureSpellCooldowns.clear();
+                pet->GetSpellHistory()->ResetAllCooldowns();
                 if (removeSated && context != CONTEXT_DUEL)
                 {
                     pet->RemoveAura(SPELL_EXHAUSTION);
