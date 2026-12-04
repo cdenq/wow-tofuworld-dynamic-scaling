@@ -10,10 +10,14 @@ INSERT INTO `rbac_permissions` (`id`, `name`) VALUES
 (104404, 'Command: temucraft difficulty vote'),
 (104405, 'Command: temucraft difficulty preview'),
 (104420, 'Command: temucraft difficulty reload');
-INSERT INTO `rbac_linked_permissions` (`id`, `linkedId`) VALUES
-(195, 104401), (1010, 104401),
-(195, 104402), (1010, 104402),
-(195, 104403), (1010, 104403),
-(195, 104404), (1010, 104404),
-(195, 104405), (1010, 104405),
-(192, 104420), (1014, 104420);
+-- Tofu: link only to roles that exist in this rbac_permissions table (roles 1010 and 1014 are not on every server, and a missing one fails the foreign key).
+INSERT INTO `rbac_linked_permissions` (`id`, `linkedId`)
+SELECT l.`id`, l.`linkedId` FROM (
+    SELECT 195 AS `id`, 104401 AS `linkedId` UNION ALL SELECT 1010, 104401
+    UNION ALL SELECT 195, 104402 UNION ALL SELECT 1010, 104402
+    UNION ALL SELECT 195, 104403 UNION ALL SELECT 1010, 104403
+    UNION ALL SELECT 195, 104404 UNION ALL SELECT 1010, 104404
+    UNION ALL SELECT 195, 104405 UNION ALL SELECT 1010, 104405
+    UNION ALL SELECT 192, 104420 UNION ALL SELECT 1014, 104420
+) AS l
+INNER JOIN `rbac_permissions` AS p ON p.`id` = l.`id`;
