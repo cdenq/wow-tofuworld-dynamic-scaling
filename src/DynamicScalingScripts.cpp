@@ -370,8 +370,9 @@ private:
         bool settingsChanged = info->settingsVersion != sDynamicScaling->GetSettingsVersion();
         info->settingsVersion = sDynamicScaling->GetSettingsVersion();
 
-        // Summons of a creature keep their summoner's current level, wherever they are
-        if (Creature* summoner = Summoner(creature))
+        // Summons of a creature keep their summoner's current level, wherever they are; with open-world scaling off they keep their own level, as at spawn and on engage (a late level change makes the client play its level up effect)
+        Creature* summoner = config.worldEnable ? Summoner(creature) : nullptr;
+        if (summoner)
         {
             FollowSummoner(creature, info, summoner);
             return;
