@@ -18,6 +18,7 @@
 #include "Map.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
+#include "Pet.h"
 #include "Player.h"
 #include "QuestDef.h"
 #include "ScriptMgr.h"
@@ -65,6 +66,36 @@ namespace
     bool IsWorldMap(Map const* map)
     {
         return map && !map->Instanceable();
+    }
+
+    // Health and mana multipliers on top of the given unscaled values. setCurrent also writes the current and maximum values
+    // (after SelectLevel); without it the caller's own UpdateAllStats and refill do that (Guardian::InitStatsForLevel).
+    void ApplyHealthAndMana(Creature* creature, DSCreatureInfo const* info, uint32 baseHealth, uint32 baseMana, bool setCurrent)
+    {
+        if (info->healthMult != 1.0f)
+        {
+            uint32 health = std::max<uint32>(1, uint32(float(baseHealth) * info->healthMult));
+            creature->SetCreateHealth(health);
+            creature->SetStatFlatModifier(UNIT_MOD_HEALTH, BASE_VALUE, float(health));
+            if (setCurrent)
+            {
+                creature->SetMaxHealth(health);
+                creature->SetHealth(health);
+                creature->ResetPlayerDamageReq();
+            }
+        }
+
+        if (info->manaMult != 1.0f && baseMana)
+        {
+            uint32 mana = uint32(float(baseMana) * info->manaMult);
+            creature->SetCreateMana(mana);
+            creature->SetStatFlatModifier(UNIT_MOD_MANA, BASE_VALUE, float(mana));
+            if (setCurrent)
+            {
+                creature->SetMaxPower(POWER_MANA, mana);
+                creature->SetPower(POWER_MANA, mana);
+            }
+        }
     }
 
     // Quest money to scale, set when the quest's XP is computed (just before its money is given)
@@ -117,6 +148,33 @@ public:
     {
         sDynamicScaling->LoadCollective();
         sDynamicScaling->ApplyQuestMinLevelFallback();
+    }
+};
+
+// Guardian::InitStats runs after SelectLevel and rebuilds a guardian's health and mana from its level and template
+// (Guardian::InitStatsForLevel), which drops the dungeon multipliers. A guardian a creature summons in a dungeon (the
+// Goblin Engineer's Remote-Controlled Golem, Van Cleef's Blackguards) gets them back here, before the core's
+// UpdateAllStats and refill to full health. Player pets and guardians are never scaled (IsCreatureEligible).
+class DynamicScalingPetScript : public PetScript
+{
+public:
+    DynamicScalingPetScript() : PetScript("DynamicScalingPetScript", { PETHOOK_ON_INIT_STATS_FOR_LEVEL }) { }
+
+    void OnInitStatsForLevel(Guardian* guardian, uint8 /*petlevel*/) override
+    {
+        if (!guardian || !sDynamicScaling->Config().enable || guardian->IsPet())
+            return;
+
+        Map* map = guardian->GetMap();
+        if (!map || !map->IsDungeon() || !sDynamicScaling->IsCreatureEligible(guardian, false))
+            return;
+
+        DSCreatureInfo* info = guardian->CustomData.Get<DSCreatureInfo>(CREATURE_INFO_KEY);
+        if (!info)
+            return;
+
+        sDynamicScaling->ComputeMultipliers(guardian, info);
+        ApplyHealthAndMana(guardian, info, guardian->GetCreateHealth(), guardian->GetCreateMana(), false);
     }
 };
 
@@ -188,25 +246,7 @@ public:
             return;
 
         sDynamicScaling->ComputeMultipliers(creature, info);
-
-        if (info->healthMult != 1.0f)
-        {
-            uint32 health = std::max<uint32>(1, uint32(float(creature->GetMaxHealth()) * info->healthMult));
-            creature->SetCreateHealth(health);
-            creature->SetStatFlatModifier(UNIT_MOD_HEALTH, BASE_VALUE, float(health));
-            creature->SetMaxHealth(health);
-            creature->SetHealth(health);
-            creature->ResetPlayerDamageReq();
-        }
-
-        if (info->manaMult != 1.0f && creature->GetMaxPower(POWER_MANA))
-        {
-            uint32 mana = uint32(float(creature->GetMaxPower(POWER_MANA)) * info->manaMult);
-            creature->SetCreateMana(mana);
-            creature->SetStatFlatModifier(UNIT_MOD_MANA, BASE_VALUE, float(mana));
-            creature->SetMaxPower(POWER_MANA, mana);
-            creature->SetPower(POWER_MANA, mana);
-        }
+        ApplyHealthAndMana(creature, info, creature->GetMaxHealth(), creature->GetMaxPower(POWER_MANA), true);
     }
 
     void OnCreatureAddWorld(Creature* creature) override
@@ -1113,6 +1153,7 @@ void AddDynamicScalingScripts()
     new DynamicScalingGlobalScript();
     new DynamicScalingWorldScript();
     new DynamicScalingCreatureScript();
+    new DynamicScalingPetScript();
     new DynamicScalingUnitScript();
     new DynamicScalingMapScript();
     new DynamicScalingPlayerScript();
